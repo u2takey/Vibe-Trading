@@ -26,17 +26,19 @@ def _load_strategy(path: str):
 
 
 def cmd_data(args) -> int:
-    df = data_mod.fetch(args.symbol, args.start, args.end, refresh=args.refresh)
-    print(f"{args.symbol.upper()}: {len(df)} rows, "
+    symbol = data_mod.normalize_symbol(args.symbol)
+    df = data_mod.fetch(symbol, args.start, args.end, refresh=args.refresh)
+    print(f"{symbol}: {len(df)} rows, "
           f"{df.index.min().date()} .. {df.index.max().date()}")
     print(df.tail(5).to_string())
-    print(f"cache: data/{args.symbol.upper()}.csv")
+    print(f"cache: data/{symbol}.csv")
     return 0
 
 
 def cmd_backtest(args) -> int:
+    symbol = data_mod.normalize_symbol(args.symbol)
     fetch_start = (pd.Timestamp(args.start) - pd.Timedelta(days=WARMUP_DAYS)).date()
-    df = data_mod.fetch(args.symbol, str(fetch_start), args.end,
+    df = data_mod.fetch(symbol, str(fetch_start), args.end,
                         refresh=args.refresh)
     if df.empty:
         raise SystemExit("no data returned")
@@ -49,16 +51,16 @@ def cmd_backtest(args) -> int:
 
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
-    stem = f"{args.symbol.upper()}_{Path(args.strategy).stem}_{args.start}_{args.end}"
+    stem = f"{symbol}_{Path(args.strategy).stem}_{args.start}_{args.end}"
     curve_path = runs / f"{stem}_equity.csv"
     result["curve"].to_csv(curve_path, index_label="date", date_format="%Y-%m-%d")
     (runs / f"{stem}_summary.json").write_text(
         json.dumps(m, indent=2, ensure_ascii=False))
     chart_path = _chart(result["curve"], runs / f"{stem}.png",
-                        f"{args.symbol.upper()} {Path(args.strategy).stem}")
+                        f"{symbol} {Path(args.strategy).stem}")
 
     pct = lambda x: f"{x * 100:.2f}%" if x is not None else "n/a"  # noqa: E731
-    print(f"== {args.symbol.upper()} | {args.strategy} | {m['start']} .. {m['end']} "
+    print(f"== {symbol} | {args.strategy} | {m['start']} .. {m['end']} "
           f"({m['trading_days']} trading days) ==")
     print(f"final equity      {m['final_equity']:,.2f}  (initial {m['initial']:,.0f})")
     print(f"total return      {pct(m['total_return'])}")
@@ -99,18 +101,20 @@ def _chart(curve: pd.DataFrame, path: Path, title: str):
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="nlquant",
-                                description="Natural-language quant backtesting (US stocks)")
+                                description="Natural-language quant backtesting (US stocks + A-shares)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("data", help="fetch/inspect daily data for a symbol")
-    d.add_argument("--symbol", required=True)
+    d.add_argument("--symbol", required=True,
+                   help="US ticker (SPY) or A-share code (600519 / 000001.SZ)")
     d.add_argument("--start", default="2020-01-01")
     d.add_argument("--end", default="2025-12-31")
     d.add_argument("--refresh", action="store_true", help="ignore cache")
     d.set_defaults(fn=cmd_data)
 
     b = sub.add_parser("backtest", help="backtest a strategy file")
-    b.add_argument("--symbol", required=True)
+    b.add_argument("--symbol", required=True,
+                   help="US ticker (SPY) or A-share code (600519 / 000001.SZ)")
     b.add_argument("--strategy", required=True, help="path to strategy .py")
     b.add_argument("--start", default="2020-01-01")
     b.add_argument("--end", default="2025-12-31")

@@ -1,19 +1,26 @@
-"""Data layer: real US daily OHLCV with disk cache.
+"""Data layer: real US + A-share daily OHLCV with disk cache.
 
 Primary source: Yahoo Finance chart API (query1.finance.yahoo.com),
 which returns raw OHLCV plus adjclose (split+dividend adjusted).
 Returns in the engine are computed on adj_close when present.
+Yahoo serves A-shares as 600519.SS (Shanghai) / 000001.SZ (Shenzhen),
+CNY, adjusted; Beijing (.BJ) symbols return 404 there (checked
+2026-12-27), so BSE codes are mapped but will fail to fetch.
 
-Fallback: Stooq CSV. As of 2026-12-27 Stooq serves a JavaScript
-browser-verification page to non-browser clients from this machine,
-so the fallback currently fails there; it is kept for other networks.
+Fallback (US symbols only): Stooq CSV. As of 2026-12-27 Stooq serves
+a JavaScript browser-verification page to non-browser clients from
+this machine, so the fallback currently fails there; it is kept for
+other networks.
 
-Cache: data/{SYMBOL}.csv holds every row ever fetched for the symbol.
-A request fully covered by the cache does not hit the network.
+Cache: data/{SYMBOL}.csv holds every row ever fetched for the symbol
+(A-shares keep their suffix, e.g. data/600519.SS.csv, so markets
+never collide). A request fully covered by the cache does not hit
+the network.
 """
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -26,8 +33,38 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 COLUMNS = ["open", "high", "low", "close", "adj_close", "volume"]
 
 
+_A_SHARE_SUFFIXED = re.compile(r"^\d{6}\.(SS|SZ|BJ)$")
+
+
+def normalize_symbol(symbol: str) -> str:
+    """Canonical Yahoo symbol.
+
+    A-share 6-digit codes map by prefix: 60/68/90 -> .SS (Shanghai),
+    00/30/20 -> .SZ (Shenzhen), 92/4xxxxx/8xxxxx -> .BJ (Beijing,
+    mapped for completeness; Yahoo has no .BJ data). Already-suffixed
+    A-share codes pass through. Anything else is treated as a US
+    ticker and upper-cased unchanged.
+    """
+    s = symbol.strip().upper()
+    if _A_SHARE_SUFFIXED.match(s):
+        return s
+    if re.fullmatch(r"\d{6}", s):
+        if s[:2] in ("60", "68", "90"):
+            return f"{s}.SS"
+        if s[:2] in ("00", "30", "20"):
+            return f"{s}.SZ"
+        if s[:2] == "92" or s[0] in "48":
+            return f"{s}.BJ"
+        raise ValueError(f"unknown A-share code prefix: {symbol!r}")
+    return s
+
+
+def is_a_share(symbol: str) -> bool:
+    return bool(_A_SHARE_SUFFIXED.match(normalize_symbol(symbol)))
+
+
 def _cache_path(symbol: str) -> Path:
-    return DATA_DIR / f"{symbol.upper()}.csv"
+    return DATA_DIR / f"{normalize_symbol(symbol)}.csv"
 
 
 def _load_cache(symbol: str) -> pd.DataFrame | None:
@@ -62,8 +99,11 @@ def _fetch_yahoo(symbol: str, start: pd.Timestamp, end: pd.Timestamp) -> pd.Data
     node = result[0]
     quote = node["indicators"]["quote"][0]
     adj = node["indicators"].get("adjclose", [{}])[0].get("adjclose")
+    # Bar timestamps are exchange-local market open; convert in the
+    # exchange's own timezone or A-share dates shift back a day.
+    tz = node.get("meta", {}).get("exchangeTimezoneName", "America/New_York")
     idx = pd.to_datetime(node["timestamp"], unit="s", utc=True).tz_convert(
-        "America/New_York").normalize().tz_localize(None)
+        tz).normalize().tz_localize(None)
     df = pd.DataFrame({
         "open": quote["open"], "high": quote["high"], "low": quote["low"],
         "close": quote["close"],
@@ -87,7 +127,12 @@ def _fetch_stooq(symbol: str, start: pd.Timestamp, end: pd.Timestamp) -> pd.Data
 
 
 def fetch(symbol: str, start: str, end: str, refresh: bool = False) -> pd.DataFrame:
-    """Daily OHLCV for [start, end] inclusive, cached under data/."""
+    """Daily OHLCV for [start, end] inclusive, cached under data/.
+
+    `symbol` may be a US ticker (SPY), a 6-digit A-share code
+    (600519, 000001), or a suffixed A-share code (600519.SS).
+    """
+    symbol = normalize_symbol(symbol)
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
     cache = None if refresh else _load_cache(symbol)
     if cache is not None and len(cache) and cache.index.min() <= start_ts \
@@ -97,7 +142,10 @@ def fetch(symbol: str, start: str, end: str, refresh: bool = False) -> pd.DataFr
 
     errors = []
     fresh = None
-    for name, fn in (("yahoo", _fetch_yahoo), ("stooq", _fetch_stooq)):
+    sources = [("yahoo", _fetch_yahoo)]
+    if not is_a_share(symbol):  # Stooq fallback covers US symbols only
+        sources.append(("stooq", _fetch_stooq))
+    for name, fn in sources:
         try:
             fresh = fn(symbol, start_ts, end_ts)
             if len(fresh):
