@@ -1,0 +1,79 @@
+"""Backtest engine.
+
+Timing convention (no lookahead): a strategy returns target position
+weights decided from data up to day t's close. The engine shifts them
+by one day, so a position decided at t's close earns day t+1's return.
+
+Returns are computed on adj_close (split+dividend adjusted) when the
+data provides it, else on close. Costs: (commission + slippage) is
+charged on the absolute change in position weight each day.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+
+def backtest(df: pd.DataFrame, positions: pd.Series, start: str,
+             commission: float = 0.0005, slippage: float = 0.0005,
+             initial: float = 100_000.0) -> dict:
+    price = df["adj_close"] if "adj_close" in df else df["close"]
+    ret = price.pct_change()
+    pos = positions.reindex(df.index).fillna(0.0).clip(-1.0, 1.0)
+    held = pos.shift(1).fillna(0.0)               # decided t, earns t+1
+    turnover = held.diff().abs().fillna(held.abs())
+    strat_ret = held * ret - turnover * (commission + slippage)
+
+    mask = df.index >= pd.Timestamp(start)
+    r = strat_ret[mask].fillna(0.0)
+    bench_ret = ret[mask].fillna(0.0)
+    equity = initial * (1 + r).cumprod()
+    bench_equity = initial * (1 + bench_ret).cumprod()
+    drawdown = equity / equity.cummax() - 1
+
+    years = max((r.index[-1] - r.index[0]).days / 365.25, 1e-9)
+    total = equity.iloc[-1] / initial - 1
+    sharpe = (r.mean() / r.std() * np.sqrt(252)) if r.std() > 0 else 0.0
+
+    # Round-trip trades: contiguous stretches with held position != 0.
+    held_eval = held[mask]
+    in_trade = held_eval != 0
+    starts = in_trade & ~in_trade.shift(1, fill_value=False)
+    trade_rets = []
+    seg_start = None
+    for date, active in in_trade.items():
+        if active and seg_start is None:
+            seg_start = date
+        if not active and seg_start is not None:
+            trade_rets.append((1 + r.loc[seg_start:date]).prod() - 1)
+            seg_start = None
+    if seg_start is not None:
+        trade_rets.append((1 + r.loc[seg_start:]).prod() - 1)
+    wins = sum(1 for t in trade_rets if t > 0)
+
+    metrics = {
+        "start": str(r.index[0].date()),
+        "end": str(r.index[-1].date()),
+        "trading_days": int(len(r)),
+        "initial": initial,
+        "final_equity": round(float(equity.iloc[-1]), 2),
+        "total_return": round(float(total), 6),
+        "cagr": round(float((1 + total) ** (1 / years) - 1), 6),
+        "max_drawdown": round(float(drawdown.min()), 6),
+        "sharpe": round(float(sharpe), 4),
+        "trade_count": len(trade_rets),
+        "win_rate": round(wins / len(trade_rets), 4) if trade_rets else None,
+        "benchmark_return": round(float(bench_equity.iloc[-1] / initial - 1), 6),
+        "commission": commission,
+        "slippage": slippage,
+    }
+    curve = pd.DataFrame({
+        "close": df["close"][mask],
+        "adj_close": price[mask],
+        "position": held_eval,
+        "strategy_return": r,
+        "equity": equity,
+        "benchmark_equity": bench_equity,
+        "drawdown": drawdown,
+    })
+    return {"metrics": metrics, "curve": curve}
