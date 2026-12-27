@@ -35,6 +35,17 @@ def cmd_data(args) -> int:
     return 0
 
 
+def cost_tier(symbol: str) -> float:
+    """Standard total cost per unit turnover (2026-12-27 audit口径）:
+    US stocks/ETFs 0.02%, A-shares 0.08% (incl. stamp duty approx),
+    crypto 0.10%. Split half commission / half slippage for reporting."""
+    if symbol.endswith("-USD"):
+        return 0.0010
+    if data_mod.is_a_share(symbol):
+        return 0.0008
+    return 0.0002
+
+
 def cmd_backtest(args) -> int:
     symbol = data_mod.normalize_symbol(args.symbol)
     fetch_start = (pd.Timestamp(args.start) - pd.Timedelta(days=WARMUP_DAYS)).date()
@@ -44,9 +55,15 @@ def cmd_backtest(args) -> int:
         raise SystemExit("no data returned")
     strategy = _load_strategy(args.strategy)
     positions = strategy.generate_positions(df)
+    # Crypto trades 7 days/week: annualize Sharpe with 365, not 252.
+    periods = 365 if symbol.endswith("-USD") else 252
+    half = cost_tier(symbol) / 2
+    commission = half if args.commission is None else args.commission
+    slippage = half if args.slippage is None else args.slippage
     result = backtest(df, positions, start=args.start,
-                      commission=args.commission, slippage=args.slippage,
-                      initial=args.initial)
+                      commission=commission, slippage=slippage,
+                      initial=args.initial, periods_per_year=periods,
+                      cash_rate=args.cash_rate)
     m = result["metrics"]
 
     runs = ROOT / "runs"
@@ -118,8 +135,12 @@ def main(argv=None) -> int:
     b.add_argument("--strategy", required=True, help="path to strategy .py")
     b.add_argument("--start", default="2020-01-01")
     b.add_argument("--end", default="2025-12-31")
-    b.add_argument("--commission", type=float, default=0.0005)
-    b.add_argument("--slippage", type=float, default=0.0005)
+    b.add_argument("--commission", type=float, default=None,
+                   help="default: half of symbol cost tier "
+                        "(US 0.02%%/A-share 0.08%%/crypto 0.10%% total)")
+    b.add_argument("--slippage", type=float, default=None)
+    b.add_argument("--cash-rate", type=float, default=0.02,
+                   help="annual interest on idle cash (default 0.02)")
     b.add_argument("--initial", type=float, default=100_000.0)
     b.add_argument("--refresh", action="store_true", help="ignore data cache")
     b.set_defaults(fn=cmd_backtest)

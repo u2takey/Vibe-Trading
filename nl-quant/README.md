@@ -1,8 +1,3 @@
-> **来源说明**：本目录是受 [HKUDS/Vibe-Trading](https://github.com/HKUDS/Vibe-Trading) 启发的精简重实现，
-> 放在该项目的 fork 里。原项目需要自备 LLM API key 才能把自然语言变成策略；
-> 这里不需要任何 LLM key——由 Cosmo（LLM 本人）把一句话策略描述写成 `strategies/` 下的 Python 文件，
-> 本工具只负责抓真实美股/A股日线数据并回测。单标的日线。
-
 # nl-quant：一句话策略 → 回测（美股 + A股）
 
 Leo 用一句话描述策略，Cosmo（LLM 本人）把描述写成 `strategies/` 下的 Python 策略文件，
@@ -30,7 +25,7 @@ python3 -m nlquant backtest --symbol SPY --strategy strategies/ma_cross.py \
 # 也可直接写带后缀的 600519.SS / 000001.SZ）
 python3 -m nlquant backtest --symbol 600519 --strategy strategies/ma_cross.py \
     --start 2020-01-01 --end 2025-12-31
-# 可选：--commission 0.0005 --slippage 0.0005 --initial 100000 --refresh（忽略缓存）
+# 可选：--commission/--slippage（默认按市场分档，见下）--cash-rate 0.02 --initial 100000 --refresh
 ```
 
 输出：终端指标表 + `runs/<SYMBOL>_<策略>_<start>_<end>_equity.csv`（逐日净值）
@@ -56,8 +51,13 @@ def generate_positions(df: pd.DataFrame) -> pd.Series:
 - **信号时点**：策略用 t 日收盘及之前的数据决定仓位，引擎将仓位后移一天，
   即 t 日收盘决定的仓位赚 **t+1 日**收益，无未来函数。回测区间前自动多抓 400 天数据预热指标。
 - **价格**：收益用 `adj_close`（拆股+分红复权价）计算；OHLC 为原始价。
-- **成本**：每次仓位变化按变化幅度收取 commission + slippage（默认各 0.05%）。
-- **指标**：总收益、CAGR、最大回撤、年化夏普（日收益×√252，无风险利率按 0）、
+- **成本（2026-12-27 审计后标准口径）**：每次仓位变化按变化幅度收取，
+  总费率分档：美股 0.02%、A股 0.08%（含印花税近似）、加密 0.10% 每单位换手，
+  佣金/滑点各半；CLI 按标的自动选档，可用 --commission/--slippage 覆盖。
+- **现金计息**：闲置现金（1-|仓位|）按 2%/年逐日计息（--cash-rate 可调）；
+  满仓做空无闲置现金、不计息（保证金利息与借券费假设相抵）。
+- **指标**：总收益、CAGR、最大回撤、年化夏普（超额口径 Rf=现金利率，
+  美股/A股×√252、加密×√365，基准同口径）、基准回撤/夏普、平均仓位与在场占比、
   交易次数与胜率（一轮连续持仓算一笔）、期末净值（初始 100,000）、同期买入持有收益。
 - 单标的、全仓权重模型：不模拟整股取整、保证金、借券费、税费和盘中成交。
 
@@ -74,8 +74,7 @@ def generate_positions(df: pd.DataFrame) -> pd.Series:
   引擎的仓位后移一天只是防未来函数的信号时点约定，不等于 T+1 成交模型；
   涨跌停日策略仍可按收盘价进出，实盘做不到，回测结果会偏乐观。
   停牌日 Yahoo 直接无该行数据，引擎把相邻行当连续交易日处理。
-- **成本**：默认佣金+滑点各 0.05% 是美股量级的假设；A股可按实际费率用
-  `--commission` 调整（卖出印花税未单独建模，可并入 commission 粗算）。
+- **成本**：A股档 0.08%/换手已含印花税粗算（未单独建模卖出单边征收）。
 
 ## 数据源
 
